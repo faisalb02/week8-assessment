@@ -1,0 +1,309 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>AI Agent Demo - Task 4</title>
+<style>
+*{box-sizing:border-box}
+body{font-family:Arial,sans-serif;background:#f4f6f9;margin:0;padding:24px;color:#1f2937}
+.container{max-width:950px;margin:auto;background:#fff;padding:24px;border-radius:12px;box-shadow:0 3px 12px #0001}
+input,textarea,select{width:100%;padding:12px;font-size:16px;margin:8px 0 14px;border:1px solid #ccc;border-radius:6px}
+textarea{min-height:90px;resize:vertical}
+button{padding:10px 16px;font-size:15px;border:0;border-radius:6px;background:#2563eb;color:white;cursor:pointer;margin:4px}
+button:disabled{background:#999;cursor:not-allowed}
+.approve{background:#15803d}.reject{background:#dc2626}
+.section{margin-top:24px;padding:18px;background:#f8fafc;border-radius:8px}
+pre{background:#eef2f7;padding:14px;border-radius:6px;white-space:pre-wrap;overflow-wrap:anywhere;min-height:40px}
+.action-card{background:white;border:1px solid #ddd;padding:14px;margin:10px 0;border-radius:8px}
+#status{font-weight:bold;margin-top:15px}
+</style>
+</head>
+<body>
+<div class="container">
+<h1>AI Agent Demo</h1>
+<h2>Enter Your Goal</h2>
+<label for="goal">Goal</label>
+<input id="goal" placeholder="Example: Calculate 5 + 5">
+<label for="toolName">Tool Name</label>
+<select id="toolName">
+<option value="calculate">calculate</option>
+<option value="query_sales">query_sales</option>
+<option value="search_kb">search_kb</option>
+<option value="write_note">write_note</option>
+<option value="draft_email">draft_email</option>
+<option value="update_crm">update_crm</option>
+</select>
+<label for="actionInput">Action Input (JSON)</label>
+<textarea id="actionInput" placeholder='Examples: {"month":"March"} or {"note":"Demo note"}'></textarea>
+<button id="runButton" type="button">Run Agent</button>
+<button id="refreshButton" type="button">Refresh Steps &amp; Pending Actions</button>
+<p id="status">Ready</p>
+<div class="section"><h2>Agent Response</h2><pre id="result">Agent response will appear here.</pre></div>
+<div class="section"><h2>Live Agent Steps / Audit Trail</h2><pre id="steps">No steps yet.</pre></div>
+<div class="section"><h2>Pending Actions - Human Approval</h2><div id="pendingActions">No pending actions.</div></div>
+</div>
+<script>
+"use strict";
+const API_URL = "http://127.0.0.1:8000";
+const RESULT_KEY = "week8_task4_agent_result";
+const RUN_ID_KEY = "week8_task4_run_id";
+let currentRunId = null;
+let isRunning = false;
+let refreshTimer = null;
+let refreshCount = 0;
+const MAX_REFRESH_COUNT = 30;
+const REFRESH_INTERVAL = 2000;
+
+const $ = id => document.getElementById(id);
+const goalInput = $("goal");
+const toolInput = $("toolName");
+const actionInputBox = $("actionInput");
+const runButton = $("runButton");
+const refreshButton = $("refreshButton");
+const statusBox = $("status");
+const resultBox = $("result");
+const stepsBox = $("steps");
+const pendingBox = $("pendingActions");
+
+function showResult(data) {
+    let text;
+    if (typeof data === "string") {
+        text = data;
+    } else {
+        try { text = JSON.stringify(data, null, 4); }
+        catch (e) { text = String(data); }
+        if (text === undefined || text === "") text = "Backend returned an empty response.";
+    }
+    resultBox.textContent = text;
+    try { localStorage.setItem(RESULT_KEY, text); } catch (e) {}
+}
+function saveRunId(value) {
+    if (value === undefined || value === null || String(value).trim() === "") return;
+    currentRunId = String(value);
+    try { localStorage.setItem(RUN_ID_KEY, currentRunId); } catch (e) {}
+}
+function findRunId(data) {
+    if (!data || typeof data !== "object") return null;
+    return data.run_id ?? data.runId ?? data.run?.run_id ??
+           data.result?.run_id ?? data.data?.run_id ?? null;
+}
+function restorePreviousData() {
+    try {
+        const savedResult = localStorage.getItem(RESULT_KEY);
+        const savedRunId = localStorage.getItem(RUN_ID_KEY);
+        if (savedResult) resultBox.textContent = savedResult;
+        if (savedRunId) currentRunId = savedRunId;
+    } catch (e) {}
+}
+async function apiRequest(path, options = {}) {
+    const response = await fetch(API_URL + path, {
+        ...options,
+        headers: {"Content-Type":"application/json", ...(options.headers || {})}
+    });
+    const text = await response.text();
+    let data;
+    try { data = text ? JSON.parse(text) : {}; }
+    catch (e) { data = {detail:text || "Invalid backend response"}; }
+    if (!response.ok) {
+        throw new Error(data.detail || data.message || `Request failed (${response.status})`);
+    }
+    return data;
+}
+function stopAutoRefresh() {
+    if (refreshTimer !== null) {
+        clearInterval(refreshTimer);
+        refreshTimer = null;
+    }
+}
+function startAutoRefresh() {
+    stopAutoRefresh();
+    refreshCount = 0;
+    refreshTimer = setInterval(async () => {
+        refreshCount++;
+        await refreshAll();
+        if (refreshCount >= MAX_REFRESH_COUNT) stopAutoRefresh();
+    }, REFRESH_INTERVAL);
+}
+function getCalculationExpression(goal) {
+    const match = goal.match(/-?\d+(?:\.\d+)?(?:\s*[+\-*/]\s*-?\d+(?:\.\d+)?)+/);
+    return match ? match[0] : null;
+}
+async function runAgent() {
+    if (isRunning) return;
+    const goal = goalInput.value.trim();
+    const toolName = toolInput.value;
+    const rawInput = actionInputBox.value.trim();
+
+    if (!goal) {
+        statusBox.textContent = "Please enter your goal.";
+        showResult("Please enter your goal first.");
+        return;
+    }
+
+    let actionInput = {};
+    if (toolName === "calculate") {
+        const expression = getCalculationExpression(goal);
+        if (!expression) {
+            statusBox.textContent = "Enter a calculation like: Calculate 5 + 5";
+            showResult("No mathematical expression found in the Goal.");
+            return;
+        }
+        actionInput = {expression};
+    } else {
+        if (!rawInput) {
+            statusBox.textContent = "Please enter Action Input JSON.";
+            showResult("Action Input JSON is required for this tool.");
+            return;
+        }
+        try { actionInput = JSON.parse(rawInput); }
+        catch (e) {
+            statusBox.textContent = "Action Input must be valid JSON.";
+            showResult("JSON error: " + e.message);
+            return;
+        }
+        if (!actionInput || Array.isArray(actionInput) || typeof actionInput !== "object") {
+            statusBox.textContent = "Action Input must be a JSON object.";
+            showResult("Action Input must be a JSON object.");
+            return;
+        }
+    }
+
+    isRunning = true;
+    runButton.disabled = true;
+    runButton.textContent = "Running...";
+    statusBox.textContent = "Sending request to backend...";
+    showResult("Running agent... please wait.");
+    stepsBox.textContent = "Loading audit steps...";
+    currentRunId = null;
+    try {
+        localStorage.removeItem(RUN_ID_KEY);
+        localStorage.removeItem(RESULT_KEY);
+    } catch (e) {}
+    stopAutoRefresh();
+
+    const requestData = {
+        user_id: "demo_user_task4",
+        goal,
+        tool_name: toolName,
+        action_input: actionInput
+    };
+
+    try {
+        const data = await apiRequest("/run", {
+            method: "POST",
+            body: JSON.stringify(requestData)
+        });
+
+        // Display the exact response returned by FastAPI immediately.
+        showResult(data);
+        saveRunId(findRunId(data));
+
+        if (data.status === "pending_approval" || data.status === "approval_required") {
+            statusBox.textContent = "Waiting for human approval.";
+        } else if (data.status === "blocked") {
+            statusBox.textContent = "Agent action was blocked.";
+        } else if (data.status === "failed" || data.status === "error") {
+            statusBox.textContent = "Agent returned an error.";
+        } else if (data.status === "budget_exceeded") {
+            statusBox.textContent = "Run stopped: budget limit reached.";
+        } else {
+            statusBox.textContent = "Agent run completed.";
+        }
+
+        await refreshAll();
+
+        // Keep response visible after audit/pending refresh finishes.
+        showResult(data);
+        startAutoRefresh();
+    } catch (e) {
+        showResult({status:"error", message:e.message});
+        statusBox.textContent = "Backend error: " + e.message;
+    } finally {
+        isRunning = false;
+        runButton.disabled = false;
+        runButton.textContent = "Run Agent";
+    }
+}
+async function refreshSteps() {
+    if (!currentRunId) {
+        stepsBox.textContent = "Run ID not available. Run the agent first.";
+        return;
+    }
+    try {
+        const data = await apiRequest("/runs/" + encodeURIComponent(currentRunId));
+        const steps = data.steps || data.audit_trail || [];
+        stepsBox.textContent = Array.isArray(steps) && steps.length
+            ? JSON.stringify(steps, null, 4)
+            : "No audit steps found for this run.";
+    } catch (e) {
+        stepsBox.textContent = "Could not load audit trail: " + e.message;
+    }
+}
+async function refreshPendingActions() {
+    try {
+        const data = await apiRequest("/pending-actions");
+        const actions = Array.isArray(data) ? data : (data.pending_actions || data.actions || []);
+        if (!Array.isArray(actions) || actions.length === 0) {
+            pendingBox.textContent = "No pending actions.";
+            return;
+        }
+        pendingBox.innerHTML = "";
+        actions.forEach(action => {
+            const card = document.createElement("div");
+            card.className = "action-card";
+            const details = document.createElement("pre");
+            details.textContent = JSON.stringify(action, null, 4);
+            card.appendChild(details);
+
+            const actionId = action.action_id ?? action.id;
+            if (actionId === undefined || actionId === null) {
+                const p = document.createElement("p");
+                p.textContent = "Action ID not found.";
+                card.appendChild(p);
+            } else {
+                const approve = document.createElement("button");
+                approve.textContent = "Approve";
+                approve.className = "approve";
+                approve.onclick = () => handleApproval(actionId, "approve");
+                const reject = document.createElement("button");
+                reject.textContent = "Reject";
+                reject.className = "reject";
+                reject.onclick = () => handleApproval(actionId, "reject");
+                card.append(approve, reject);
+            }
+            pendingBox.appendChild(card);
+        });
+    } catch (e) {
+        pendingBox.textContent = "Could not load pending actions: " + e.message;
+    }
+}
+async function handleApproval(actionId, decision) {
+    statusBox.textContent = decision === "approve" ? "Approving action..." : "Rejecting action...";
+    try {
+        const data = await apiRequest(
+            `/pending-actions/${encodeURIComponent(actionId)}/${decision}`,
+            {method:"POST", body:JSON.stringify({})}
+        );
+        showResult(data);
+        statusBox.textContent = `Action ${decision} completed.`;
+        await refreshAll();
+        showResult(data);
+    } catch (e) {
+        showResult({status:"error", message:e.message});
+        statusBox.textContent = `Could not ${decision}: ${e.message}`;
+    }
+}
+async function refreshAll() {
+    await Promise.all([refreshSteps(), refreshPendingActions()]);
+}
+runButton.addEventListener("click", runAgent);
+refreshButton.addEventListener("click", refreshAll);
+window.addEventListener("load", async () => {
+    restorePreviousData();
+    await refreshAll();
+    if (currentRunId) startAutoRefresh();
+});
+</script>
+</body>
+</html>
